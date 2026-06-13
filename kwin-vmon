@@ -1,0 +1,892 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C.UTF-8
+
+APP_NAME="kwin-vmon"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/$APP_NAME"
+PROFILES_DIR="$CONFIG_DIR/profiles"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-$CONFIG_DIR/runtime}/$APP_NAME"
+
+mkdir -p "$PROFILES_DIR" "$RUNTIME_DIR"
+
+# ---------- helpers ----------
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+info() {
+  echo "$*"
+}
+
+warn() {
+  echo "Warning: $*" >&2
+}
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "Missing dependency: $1"
+}
+
+validate_name() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "Profile name cannot be empty."
+  [[ "$name" =~ ^[a-zA-Z0-9-]+$ ]] || die "Invalid profile name: $name. Use only letters, numbers and dashes."
+}
+
+validate_number() {
+  local value="${1:-}"
+  local label="${2:-number}"
+  [[ "$value" =~ ^[0-9]+$ ]] || die "Invalid $label: $value"
+}
+
+profile_path() {
+  local name="$1"
+  validate_name "$name"
+  echo "$PROFILES_DIR/$name.conf"
+}
+
+pid_path() {
+  local name="$1"
+  validate_name "$name"
+  echo "$RUNTIME_DIR/$name.pid"
+}
+
+quote_value() {
+  # Safely quote a value for shell-compatible .conf files.
+  printf '%q' "$1"
+}
+
+write_profile() {
+  local name="$1"
+  local width="$2"
+  local height="$3"
+  local refresh="$4"
+  local port="$5"
+  local password="$6"
+  local autostart="${7:-false}"
+  local file
+
+  file="$(profile_path "$name")"
+
+  cat > "$file" <<EOF_PROFILE
+VMON_NAME=$(quote_value "$name")
+VMON_WIDTH=$(quote_value "$width")
+VMON_HEIGHT=$(quote_value "$height")
+VMON_REFRESH=$(quote_value "$refresh")
+VMON_PORT=$(quote_value "$port")
+VMON_PASSWORD=$(quote_value "$password")
+VMON_AUTOSTART=$(quote_value "$autostart")
+EOF_PROFILE
+
+  chmod 600 "$file"
+}
+
+load_profile() {
+  local file="$1"
+  [[ -f "$file" ]] || die "Profile not found: $file"
+
+  # Reset variables to prevent leakage from previously loaded profiles
+  VMON_NAME=""
+  VMON_WIDTH=""
+  VMON_HEIGHT=""
+  VMON_REFRESH=""
+  VMON_PORT=""
+  VMON_PASSWORD=""
+  VMON_AUTOSTART=""
+
+  # shellcheck source=/dev/null
+  source "$file"
+
+  [[ -n "${VMON_NAME:-}" ]] || die "Invalid profile: missing VMON_NAME"
+  [[ -n "${VMON_WIDTH:-}" ]] || die "Invalid profile: missing VMON_WIDTH"
+  [[ -n "${VMON_HEIGHT:-}" ]] || die "Invalid profile: missing VMON_HEIGHT"
+  [[ -n "${VMON_REFRESH:-}" ]] || die "Invalid profile: missing VMON_REFRESH"
+  [[ -n "${VMON_PORT:-}" ]] || die "Invalid profile: missing VMON_PORT"
+  [[ -n "${VMON_PASSWORD:-}" ]] || die "Invalid profile: missing VMON_PASSWORD"
+  VMON_AUTOSTART="${VMON_AUTOSTART:-false}"
+
+  validate_name "$VMON_NAME"
+  validate_number "$VMON_WIDTH" "width"
+  validate_number "$VMON_HEIGHT" "height"
+  validate_number "$VMON_REFRESH" "refresh rate"
+  validate_number "$VMON_PORT" "port"
+}
+
+profile_exists() {
+  local name="$1"
+  [[ -f "$(profile_path "$name")" ]]
+}
+
+# ---------- runtime ----------
+
+get_running_monitors() {
+  local line pid name port res
+  ( ps -u "$USER" -o pid,args | grep "krfb-virtualmonitor" | grep -v "grep" || true ) | while read -r line; do
+    pid="$(awk '{print $1}' <<< "$line")"
+    if [[ "$line" =~ --name[[:space:]]+kwin-vmon-([^[:space:]]+) ]]; then
+      name="${BASH_REMATCH[1]}"
+    else
+      continue
+    fi
+    if [[ "$line" =~ --port[[:space:]]+([0-9]+) ]]; then
+      port="${BASH_REMATCH[1]}"
+    else
+      port="unknown"
+    fi
+    if [[ "$line" =~ --resolution[[:space:]]+([^[:space:]]+) ]]; then
+      res="${BASH_REMATCH[1]}"
+    else
+      res="unknown"
+    fi
+    echo "$name $pid $port $res"
+  done
+}
+
+is_pid_running() {
+  local pid="${1:-}"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null
+}
+
+is_running() {
+  local name="$1"
+  local pid
+
+  local pid_file
+  pid_file="$(pid_path "$name")"
+  if [[ -f "$pid_file" ]]; then
+    pid="$(cat "$pid_file" 2>/dev/null || true)"
+    if is_pid_running "$pid"; then
+      return 0
+    fi
+  fi
+
+  # Fallback to process table lookup with kwin-vmon- prefix
+  pid="$(pgrep -u "$USER" -f "krfb-virtualmonitor .*--name kwin-vmon-$name( |$)" | head -n 1 || true)"
+  if [[ -n "$pid" ]]; then
+    echo "$pid" > "$(pid_path "$name")"
+    return 0
+  fi
+
+  return 1
+}
+
+cleanup_stale_pid() {
+  local name="$1"
+  local pid_file pid
+
+  pid_file="$(pid_path "$name")"
+  [[ -f "$pid_file" ]] || return 0
+
+  pid="$(cat "$pid_file" 2>/dev/null || true)"
+  if ! is_pid_running "$pid"; then
+    rm -f "$pid_file"
+  fi
+}
+
+# ---------- port checks ----------
+
+is_port_free() {
+  local port="$1"
+
+  [[ "$port" =~ ^[0-9]+$ ]] || return 1
+  (( port >= 1 && port <= 65535 )) || return 1
+
+  # Check TCP listening sockets. krfb-virtualmonitor exposes VNC over TCP.
+  ! ss -ltn "( sport = :$port )" 2>/dev/null | awk 'NR > 1 { found=1 } END { exit found ? 0 : 1 }'
+}
+
+choose_port() {
+  require_cmd ss
+
+  local port
+
+  while true; do
+    read -rp "VNC port [5905]: " port
+    port="${port:-5905}"
+
+    if ! [[ "$port" =~ ^[0-9]+$ ]]; then
+      echo "Invalid port. Use a number from 1 to 65535." >&2
+      continue
+    fi
+
+    if (( port < 1 || port > 65535 )); then
+      echo "Invalid port. Use a number from 1 to 65535." >&2
+      continue
+    fi
+
+    if ! is_port_free "$port"; then
+      echo "Port $port is already in use. Please choose another one." >&2
+      continue
+    fi
+
+    echo "$port"
+    return 0
+  done
+}
+
+# ---------- interactive choices ----------
+
+choose_resolution() {
+  local choice custom width height
+
+  echo >&2
+  echo "Select resolution:" >&2
+  echo "  1) Custom" >&2
+  echo "  2) 720x480" >&2
+  echo "  3) 1280x720" >&2
+  echo "  4) 1600x900" >&2
+  echo "  5) 1920x1080" >&2
+
+  while true; do
+    read -rp "Choice [5]: " choice
+    choice="${choice:-5}"
+
+    case "$choice" in
+      1)
+        while true; do
+          read -rp "Custom resolution, e.g. 2560x1440: " custom
+
+          if [[ "$custom" =~ ^([0-9]{3,5})x([0-9]{3,5})$ ]]; then
+            width="${BASH_REMATCH[1]}"
+            height="${BASH_REMATCH[2]}"
+            echo "$width $height"
+            return 0
+          fi
+
+          echo "Invalid resolution. Use format like 1920x1080." >&2
+        done
+        ;;
+      2) echo "720 480"; return 0 ;;
+      3) echo "1280 720"; return 0 ;;
+      4) echo "1600 900"; return 0 ;;
+      5) echo "1920 1080"; return 0 ;;
+      *) echo "Invalid choice." >&2 ;;
+    esac
+  done
+}
+
+choose_refresh() {
+  local choice custom
+
+  echo >&2
+  echo "Select refresh rate:" >&2
+  echo "  1) Custom" >&2
+  echo "  2) 60 Hz" >&2
+  echo "  3) 50 Hz" >&2
+  echo "  4) 30 Hz" >&2
+  echo "  5) 25 Hz" >&2
+  echo "  6) 24 Hz" >&2
+
+  while true; do
+    read -rp "Choice [2]: " choice
+    choice="${choice:-2}"
+
+    case "$choice" in
+      1)
+        while true; do
+          read -rp "Custom refresh rate in Hz, e.g. 120: " custom
+
+          if [[ "$custom" =~ ^[0-9]+$ ]] && (( custom > 0 && custom <= 1000 )); then
+            echo "$custom"
+            return 0
+          fi
+
+          echo "Invalid refresh rate. Use a positive integer, e.g. 60 or 120." >&2
+        done
+        ;;
+      2) echo "60"; return 0 ;;
+      3) echo "50"; return 0 ;;
+      4) echo "30"; return 0 ;;
+      5) echo "25"; return 0 ;;
+      6) echo "24"; return 0 ;;
+      *) echo "Invalid choice." >&2 ;;
+    esac
+  done
+}
+
+# ---------- KDE / KScreen ----------
+
+apply_refresh() {
+  local name="$1"
+  local width="$2"
+  local height="$3"
+  local refresh="$4"
+  local mhz output
+
+  require_cmd kscreen-doctor
+
+  mhz=$((refresh * 1000))
+  output="Virtual-kwin-vmon-$name"
+
+  # Some versions/setups may already have the mode or may not expose the output immediately.
+  # Do not fail startup if custom mode application fails.
+  kscreen-doctor "output.$output.addCustomMode.$width.$height.$mhz.full" >/dev/null 2>&1 || true
+  kscreen-doctor "output.$output.mode.${width}x${height}@${refresh}" >/dev/null 2>&1 || true
+}
+
+# ---------- commands ----------
+
+list_profiles() {
+  shopt -s nullglob
+
+  local files=("$PROFILES_DIR"/*.conf)
+
+  # Get running monitors first
+  local running_monitors=()
+  local line r_name r_pid r_port r_res
+  while read -r line; do
+    [[ -n "$line" ]] && running_monitors+=("$line")
+  done <<< "$(get_running_monitors)"
+
+  if (( ${#files[@]} == 0 && ${#running_monitors[@]} == 0 )); then
+    echo "No profiles or running monitors found. Create one with: kwin-vmon create"
+    return 0
+  fi
+
+  printf "%-24s %-9s %-16s %-8s %-10s\n" "NAME" "STATUS" "RESOLUTION" "REFRESH" "PORT"
+  printf "%-24s %-9s %-16s %-8s %-10s\n" "------------------------" "---------" "----------------" "--------" "----------"
+
+  # 1. Print known profiles
+  local file status
+  local printed_names=()
+  for file in "${files[@]}"; do
+    load_profile "$file"
+    cleanup_stale_pid "$VMON_NAME"
+
+    status="stopped"
+    if is_running "$VMON_NAME"; then
+      status="running"
+    fi
+    printed_names+=("$VMON_NAME")
+
+    printf "%-24s %-9s %-16s %-8s %-10s\n" \
+      "$VMON_NAME" \
+      "$status" \
+      "${VMON_WIDTH}x${VMON_HEIGHT}" \
+      "${VMON_REFRESH}Hz" \
+      "$VMON_PORT"
+  done
+
+  # 2. Print orphaned running processes (processes with no profile config)
+  for line in "${running_monitors[@]}"; do
+    r_name="$(awk '{print $1}' <<< "$line")"
+    r_pid="$(awk '{print $2}' <<< "$line")"
+    r_port="$(awk '{print $3}' <<< "$line")"
+    r_res="$(awk '{print $4}' <<< "$line")"
+
+    # Check if this name was already printed (i.e. has a profile config)
+    local known=false
+    local p
+    for p in "${printed_names[@]}"; do
+      if [[ "$p" == "$r_name" ]]; then
+        known=true
+        break
+      fi
+    done
+
+    if [[ "$known" == "false" ]]; then
+      # Recreate the profile's PID file just in case they want to stop it
+      echo "$r_pid" > "$(pid_path "$r_name")" 2>/dev/null || true
+
+      printf "%-24s %-9s %-16s %-8s %-10s\n" \
+        "$r_name (orphaned)" \
+        "running" \
+        "$r_res" \
+        "-" \
+        "$r_port"
+    fi
+  done
+}
+
+create_profile() {
+  local name width height refresh port password file resolution autostart
+
+  echo "Create virtual monitor profile"
+  echo
+
+  while true; do
+    read -rp "Name: " name
+
+    if [[ -z "$name" ]]; then
+      echo "Name cannot be empty."
+      continue
+    fi
+
+    if ! [[ "$name" =~ ^[a-zA-Z0-9-]+$ ]]; then
+      echo "Invalid name. Use only letters, numbers and dashes."
+      continue
+    fi
+
+    file="$(profile_path "$name")"
+    if [[ -f "$file" ]]; then
+      echo "Profile '$name' already exists. Choose another name."
+      continue
+    fi
+
+    break
+  done
+
+  resolution="$(choose_resolution)"
+  width="$(awk '{print $1}' <<< "$resolution")"
+  height="$(awk '{print $2}' <<< "$resolution")"
+
+  refresh="$(choose_refresh)"
+
+  echo
+  port="$(choose_port)"
+
+  echo
+  read -rsp "Password [123456]: " password
+  echo
+  password="${password:-123456}"
+
+  autostart="false"
+
+  write_profile "$name" "$width" "$height" "$refresh" "$port" "$password" "$autostart"
+
+  echo "Created profile '$name': ${width}x${height} @ ${refresh}Hz, port $port."
+}
+
+start_profile() {
+  local name="$1"
+  local file pid
+
+  file="$(profile_path "$name")"
+  load_profile "$file"
+  cleanup_stale_pid "$VMON_NAME"
+
+  if is_running "$VMON_NAME"; then
+    echo "Profile '$VMON_NAME' is already running."
+    return 0
+  fi
+
+  require_cmd krfb-virtualmonitor
+  require_cmd kscreen-doctor
+
+  # Re-check port at startup. A port that was free during profile creation may now be occupied.
+  if ! is_port_free "$VMON_PORT"; then
+    die "Port $VMON_PORT is already in use. Edit the profile or stop the process using that port."
+  fi
+
+  # Start using systemd-run for stability, completely detached from the CLI terminal lifecycle
+  require_cmd systemd-run
+  systemd-run --user --unit="kwin-vmon-$VMON_NAME" \
+    krfb-virtualmonitor \
+      --name "kwin-vmon-$VMON_NAME" \
+      --resolution "${VMON_WIDTH}x${VMON_HEIGHT}" \
+      --password "$VMON_PASSWORD" \
+      --port "$VMON_PORT" >/dev/null 2>&1
+
+  # Give KWin/KScreen a moment to expose the new output.
+  sleep 2
+
+  pid="$(systemctl --user show --property=MainPID --value "kwin-vmon-$VMON_NAME" 2>/dev/null || true)"
+
+  if [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 0 )) && is_pid_running "$pid"; then
+    echo "$pid" > "$(pid_path "$VMON_NAME")"
+    apply_refresh "$VMON_NAME" "$VMON_WIDTH" "$VMON_HEIGHT" "$VMON_REFRESH"
+    echo "Started '$VMON_NAME' with PID $pid (via systemd)."
+  else
+    systemctl --user stop "kwin-vmon-$VMON_NAME" >/dev/null 2>&1 || true
+    rm -f "$(pid_path "$VMON_NAME")"
+    die "Failed to start krfb-virtualmonitor for '$VMON_NAME'. Check log: systemctl --user status kwin-vmon-$VMON_NAME"
+  fi
+}
+
+stop_profile() {
+  local name="$1"
+  local pid_file pid pid_fallback stopped=false
+
+  validate_name "$name"
+  pid_file="$(pid_path "$name")"
+
+  # Cleanly disable display output in KWin first
+  require_cmd kscreen-doctor
+  kscreen-doctor "output.Virtual-kwin-vmon-$name.disable" >/dev/null 2>&1 || true
+
+  # Check if it was running before we stop it
+  if is_running "$name"; then
+    stopped=true
+  fi
+
+  # Stop the systemd service if it exists
+  systemctl --user stop "kwin-vmon-$name" >/dev/null 2>&1 || true
+
+  if [[ ! -f "$pid_file" ]]; then
+    # Even if PID file is missing, try to find and kill it via process table lookup
+    pid="$(pgrep -u "$USER" -f "krfb-virtualmonitor .*--name kwin-vmon-$name( |$)" | head -n 1 || true)"
+    if [[ -n "$pid" ]]; then
+      kill "$pid" 2>/dev/null || true
+      echo "Stopped '$name'."
+    elif [[ "$stopped" == "true" ]]; then
+      echo "Stopped '$name'."
+    else
+      echo "Profile '$name' is not running."
+    fi
+    return 0
+  fi
+
+  pid="$(cat "$pid_file" 2>/dev/null || true)"
+
+  if is_pid_running "$pid"; then
+    kill "$pid" 2>/dev/null || true
+    echo "Stopped '$name'."
+  elif [[ "$stopped" == "true" ]]; then
+    echo "Stopped '$name'."
+  else
+    # Fallback lookup in case PID file was incorrect
+    pid_fallback="$(pgrep -u "$USER" -f "krfb-virtualmonitor .*--name kwin-vmon-$name( |$)" | head -n 1 || true)"
+    if [[ -n "$pid_fallback" ]]; then
+      kill "$pid_fallback" 2>/dev/null || true
+      echo "Stopped '$name'."
+    else
+      echo "Removed stale PID file for '$name'."
+    fi
+  fi
+
+  rm -f "$pid_file"
+}
+
+restart_profile() {
+  local name="$1"
+  stop_profile "$name" || true
+  start_profile "$name"
+}
+
+delete_profile() {
+  local name="$1"
+  local file answer
+
+  validate_name "$name"
+  file="$(profile_path "$name")"
+  [[ -f "$file" ]] || die "Profile not found: $name"
+
+  if is_running "$name"; then
+    echo "Profile '$name' is running. It will be stopped before deletion."
+  fi
+
+  read -rp "Delete profile '$name'? [y/N]: " answer
+  case "$answer" in
+    y|Y|yes|YES)
+      stop_profile "$name" || true
+      rm -f "$file"
+      echo "Deleted profile '$name'."
+      ;;
+    *)
+      echo "Cancelled."
+      ;;
+  esac
+}
+
+edit_profile() {
+  local name="$1"
+  local file resolution width height refresh port password keep_password autostart
+
+  file="$(profile_path "$name")"
+  load_profile "$file"
+
+  echo "Edit profile '$VMON_NAME'"
+  echo "Current: ${VMON_WIDTH}x${VMON_HEIGHT} @ ${VMON_REFRESH}Hz, port $VMON_PORT"
+  echo
+
+  resolution="$(choose_resolution)"
+  width="$(awk '{print $1}' <<< "$resolution")"
+  height="$(awk '{print $2}' <<< "$resolution")"
+
+  refresh="$(choose_refresh)"
+
+  echo
+  port="$(choose_port)"
+
+  echo
+  read -rp "Keep existing password? [Y/n]: " keep_password
+  keep_password="${keep_password:-Y}"
+
+  case "$keep_password" in
+    n|N|no|NO)
+      read -rsp "New password [123456]: " password
+      echo
+      password="${password:-123456}"
+      ;;
+    *)
+      password="$VMON_PASSWORD"
+      ;;
+  esac
+
+  autostart="${VMON_AUTOSTART:-false}"
+  write_profile "$VMON_NAME" "$width" "$height" "$refresh" "$port" "$password" "$autostart"
+
+  echo "Updated profile '$VMON_NAME'. Restart it to apply changes."
+}
+
+kill_all() {
+  local answer
+  read -rp "Kill all kwin-vmon virtual monitors started by your user? [y/N]: " answer
+  case "$answer" in
+    y|Y|yes|YES)
+      require_cmd kscreen-doctor
+      # First, disable the outputs via kscreen-doctor to let KWin clean them up
+      local line r_name r_pid
+      while read -r line; do
+        if [[ -n "$line" ]]; then
+          r_name="$(awk '{print $1}' <<< "$line")"
+          r_pid="$(awk '{print $2}' <<< "$line")"
+          kscreen-doctor "output.Virtual-kwin-vmon-$r_name.disable" >/dev/null 2>&1 || true
+          kill "$r_pid" 2>/dev/null || true
+        fi
+      done <<< "$(get_running_monitors)"
+      rm -f "$RUNTIME_DIR"/*.pid 2>/dev/null || true
+      echo "Stopped all kwin-vmon virtual monitors for user '$USER'."
+      ;;
+    *)
+      echo "Cancelled."
+      ;;
+  esac
+}
+
+show_outputs() {
+  require_cmd kscreen-doctor
+  kscreen-doctor -o
+}
+
+select_profile_interactive() {
+  local filter="$1"
+  local prompt_text="$2"
+  shopt -s nullglob
+  local files=("$PROFILES_DIR"/*.conf)
+
+  # Get running monitors first
+  local running_monitors=()
+  local line r_name r_pid r_port r_res
+  while read -r line; do
+    [[ -n "$line" ]] && running_monitors+=("$line")
+  done <<< "$(get_running_monitors)"
+
+  if (( ${#files[@]} == 0 && ${#running_monitors[@]} == 0 )); then
+    echo "No profiles or running monitors found." >&2
+    return 1
+  fi
+
+  local file status
+  local matching_profiles=()
+  local printed_names=()
+
+  # 1. Add profiles from config files
+  for file in "${files[@]}"; do
+    load_profile "$file"
+    cleanup_stale_pid "$VMON_NAME"
+
+    status="stopped"
+    if is_running "$VMON_NAME"; then
+      status="running"
+    fi
+
+    if [[ "$filter" == "all" ]] || [[ "$filter" == "$status" ]]; then
+      matching_profiles+=("$VMON_NAME")
+    fi
+    printed_names+=("$VMON_NAME")
+  done
+
+  # 2. Add running orphaned displays (only if filter is 'running' or 'all')
+  if [[ "$filter" == "running" ]] || [[ "$filter" == "all" ]]; then
+    for line in "${running_monitors[@]}"; do
+      r_name="$(awk '{print $1}' <<< "$line")"
+      r_pid="$(awk '{print $2}' <<< "$line")"
+
+      # Check if already added
+      local known=false
+      local p
+      for p in "${printed_names[@]}"; do
+        if [[ "$p" == "$r_name" ]]; then
+          known=true
+          break
+        fi
+      done
+
+      if [[ "$known" == "false" ]]; then
+        matching_profiles+=("$r_name")
+        # Recreate PID file for stopping
+        echo "$r_pid" > "$(pid_path "$r_name")" 2>/dev/null || true
+      fi
+    done
+  fi
+
+  if (( ${#matching_profiles[@]} == 0 )); then
+    if [[ "$filter" == "running" ]]; then
+      echo "No running profiles found." >&2
+    elif [[ "$filter" == "stopped" ]]; then
+      echo "No inactive profiles found." >&2
+    else
+      echo "No matching profiles found." >&2
+    fi
+    return 1
+  fi
+
+  echo >&2
+  echo "$prompt_text:" >&2
+  local i name
+  for (( i=0; i<${#matching_profiles[@]}; i++ )); do
+    echo "  $((i+1))) ${matching_profiles[i]}" >&2
+  done
+  echo "  q) Go back" >&2
+
+  local choice
+  while true; do
+    read -rp "Choice [1-${#matching_profiles[@]} or q]: " choice
+    if [[ "$choice" == "q" ]] || [[ "$choice" == "Q" ]]; then
+      return 1
+    fi
+    if [[ -z "$choice" ]]; then
+      continue
+    fi
+    if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#matching_profiles[@]} )); then
+      echo "${matching_profiles[choice-1]}"
+      return 0
+    fi
+    echo "Invalid choice." >&2
+  done
+}
+
+interactive_menu() {
+  while true; do
+    echo
+    echo "kwin-vmon - KDE Wayland virtual monitor launcher"
+    echo
+    list_profiles
+    echo
+    echo "Actions:"
+    echo "  1) Create profile"
+    echo "  2) Start profile"
+    echo "  3) Stop profile"
+    echo "  4) Restart profile"
+    echo "  5) Edit profile"
+    echo "  6) Delete profile"
+    echo "  7) Show KScreen outputs"
+    echo "  8) Kill all virtual monitors"
+    echo "  q) Quit"
+    echo
+
+    local choice name
+    read -rp "Choice: " choice
+
+    case "$choice" in
+      1) create_profile ;;
+      2)
+        if ! name="$(select_profile_interactive "stopped" "Select profile to start")"; then
+          continue
+        fi
+        start_profile "$name"
+        ;;
+      3)
+        if ! name="$(select_profile_interactive "running" "Select profile to stop")"; then
+          continue
+        fi
+        stop_profile "$name"
+        ;;
+      4)
+        if ! name="$(select_profile_interactive "all" "Select profile to restart")"; then
+          continue
+        fi
+        restart_profile "$name"
+        ;;
+      5)
+        if ! name="$(select_profile_interactive "all" "Select profile to edit")"; then
+          continue
+        fi
+        edit_profile "$name"
+        ;;
+      6)
+        if ! name="$(select_profile_interactive "all" "Select profile to delete")"; then
+          continue
+        fi
+        delete_profile "$name"
+        ;;
+      7) show_outputs ;;
+      8) kill_all ;;
+      q|Q) exit 0 ;;
+      *) echo "Invalid choice." ;;
+    esac
+  done
+}
+
+usage() {
+  cat <<EOF_USAGE
+Usage:
+  kwin-vmon
+  kwin-vmon list
+  kwin-vmon create
+  kwin-vmon start <name>
+  kwin-vmon stop <name>
+  kwin-vmon restart <name>
+  kwin-vmon edit <name>
+  kwin-vmon delete <name>
+  kwin-vmon outputs
+  kwin-vmon kill-all
+  kwin-vmon help
+
+Profiles:
+  $PROFILES_DIR
+
+Runtime:
+  $RUNTIME_DIR
+
+Dependencies:
+  krfb-virtualmonitor, kscreen-doctor, ss
+
+Fedora KDE install example:
+  sudo dnf install krfb kscreen iproute
+EOF_USAGE
+}
+
+main() {
+  local cmd="${1:-menu}"
+
+  case "$cmd" in
+    menu)
+      interactive_menu
+      ;;
+    list|ls)
+      list_profiles
+      ;;
+    create|new)
+      create_profile
+      ;;
+    start)
+      [[ -n "${2:-}" ]] || die "Missing profile name."
+      start_profile "$2"
+      ;;
+    stop)
+      [[ -n "${2:-}" ]] || die "Missing profile name."
+      stop_profile "$2"
+      ;;
+    restart)
+      [[ -n "${2:-}" ]] || die "Missing profile name."
+      restart_profile "$2"
+      ;;
+    edit)
+      [[ -n "${2:-}" ]] || die "Missing profile name."
+      edit_profile "$2"
+      ;;
+    delete|remove|rm)
+      [[ -n "${2:-}" ]] || die "Missing profile name."
+      delete_profile "$2"
+      ;;
+    outputs)
+      show_outputs
+      ;;
+    kill-all)
+      kill_all
+      ;;
+    help|-h|--help)
+      usage
+      ;;
+    *)
+      usage
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
